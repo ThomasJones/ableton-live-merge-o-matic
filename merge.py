@@ -471,8 +471,171 @@ def oracle_check(orig_b: str, silence_b: str, inserted_beats: float) -> bool:
     return False
 
 
+# --- graft B into A -------------------------------------------------------
+
+def _master_envelopes(doc: als.AlsDoc) -> dict[str, ET.Element]:
+    """Classify the Main-track envelopes by event type:
+    'tempo' (FloatEvent) and 'timesig' (EnumEvent)."""
+    out: dict[str, ET.Element] = {}
+    for env in doc.master_track.findall(
+        "AutomationEnvelopes/Envelopes/AutomationEnvelope"
+    ):
+        events = env.find("Automation/Events")
+        if events is None:
+            continue
+        tags = {c.tag for c in events}
+        if "FloatEvent" in tags:
+            out["tempo"] = env
+        elif "EnumEvent" in tags:
+            out["timesig"] = env
+    return out
+
+
+def _initial_value(env: ET.Element) -> str | None:
+    """The value an envelope holds at its start (its sentinel event, else the
+    first real event)."""
+    events = env.find("Automation/Events")
+    if events is None:
+        return None
+    for e in events:
+        if float(e.get("Time")) == SENTINEL_TIME:
+            return e.get("Value")
+    first = list(events)
+    return first[0].get("Value") if first else None
+
+
+def _splice_envelope(a_env: ET.Element, b_env: ET.Element,
+                     seam_time: float) -> int:
+    """Append B's (already time-shifted) envelope events onto A's, inserting a
+    breakpoint at seam_time with B's initial value so A's last value does not
+    bleed past the seam. Drops B's sentinel, keeps events time-sorted, and
+    renumbers event Ids for uniqueness. Returns the appended count."""
+    a_events = a_env.find("Automation/Events")
+    b_events = b_env.find("Automation/Events")
+    if a_events is None or b_events is None:
+        return 0
+
+    b_list = [e for e in b_events
+              if float(e.get("Time")) != SENTINEL_TIME]
+    if not b_list:
+        return 0
+    event_tag = b_list[0].tag
+
+    # Seam breakpoint: B's starting value, placed exactly at the seam.
+    b_initial = _initial_value(b_env)
+    seam = ET.Element(event_tag, {"Time": _fmt_num(seam_time),
+                                  "Value": b_initial})
+
+    for e in [seam, *b_list]:
+        a_events.append(e)
+
+    # Re-sort by time (sentinel sorts first) and renumber Ids 0..n.
+    ordered = sorted(a_events, key=lambda e: float(e.get("Time")))
+    for child in list(a_events):
+        a_events.remove(child)
+    for i, e in enumerate(ordered):
+        e.set("Id", str(i))
+        a_events.append(e)
+    return len(b_list) + 1
+
+
+def _fmt_num(x: float) -> str:
+    return str(int(x)) if x == int(x) else repr(x)
+
+
+def graft(doc_a: als.AlsDoc, doc_b: als.AlsDoc, seam_time: float) -> dict:
+    """Assemble the merged set into doc_a (mutated in place).
+
+    Assumes doc_b has ALREADY been shifted (shift_times) and remapped
+    (remap_ids). Steps:
+      1. Append B's non-return tracks before A's first return track.
+      2. Splice B's tempo + time-sig envelopes onto A's Main track (seam bp).
+      3. Append B's locators to A's.
+      4. Bump A's NextPointeeId above the merged max.
+    B's return tracks are dropped (sends verified unused; B's tracks keep their
+    2 send holders matching A's 2 returns).
+    """
+    counts = {"tracks_added": 0, "tempo_events": 0, "timesig_events": 0,
+              "locators_added": 0}
+
+    # 1. tracks — insert before A's first ReturnTrack (returns stay last).
+    a_tracks = doc_a.tracks
+    children = list(a_tracks)
+    insert_at = len(children)
+    for i, t in enumerate(children):
+        if t.tag == "ReturnTrack":
+            insert_at = i
+            break
+    b_tracks = [t for t in doc_b.tracks if t.tag != "ReturnTrack"]
+    for offset, t in enumerate(b_tracks):
+        a_tracks.insert(insert_at + offset, t)
+        counts["tracks_added"] += 1
+
+    # 2. envelopes
+    a_env = _master_envelopes(doc_a)
+    b_env = _master_envelopes(doc_b)
+    if "tempo" in a_env and "tempo" in b_env:
+        counts["tempo_events"] = _splice_envelope(
+            a_env["tempo"], b_env["tempo"], seam_time)
+    if "timesig" in a_env and "timesig" in b_env:
+        counts["timesig_events"] = _splice_envelope(
+            a_env["timesig"], b_env["timesig"], seam_time)
+
+    # 3. locators
+    a_loc = doc_a.locators.find("Locators")
+    b_loc = doc_b.locators.find("Locators")
+    if a_loc is not None and b_loc is not None:
+        for loc in list(b_loc):
+            a_loc.append(loc)
+            counts["locators_added"] += 1
+
+    # 4. watermark
+    merged_pmax = max(pointee_def_ids(doc_a))
+    doc_a.liveset.find("NextPointeeId").set("Value", str(merged_pmax + 1))
+
+    return counts
+
+
+def merge(path_a: str, path_b: str, out_path: str | None = None,
+          *, verbose: bool = True) -> str:
+    """Full pipeline: OFFSET from A, shift+remap B, graft into A, write a NEW
+    `.als`. Returns the output path. Never modifies the inputs on disk."""
+    doc_a = als.load(path_a, check_version=False)
+    doc_b = als.load(path_b, check_version=False)
+
+    length = arrangement_length(doc_a)
+    offset = length.offset
+    p_off = int(doc_a.liveset.find("NextPointeeId").get("Value"))
+    t_off = max(track_def_ids(doc_a)) + 1
+
+    shift = shift_times(doc_b, offset)
+    remap = remap_ids(doc_b, p_off, t_off)
+    grafted = graft(doc_a, doc_b, offset)
+
+    if out_path is None:
+        out_path = als.out_path_for(path_a, "_MERGED")
+    als.save(doc_a, out_path)
+
+    if verbose:
+        print(f"OFFSET={offset} (A end {length.raw_end}, driver {length.driver})")
+        print(f"shift={shift}")
+        print(f"remap={remap}")
+        print(f"graft={grafted}")
+        print(f"wrote {out_path}")
+    return out_path
+
+
 if __name__ == "__main__":
     import sys
+    if len(sys.argv) > 1 and sys.argv[1] == "--merge":
+        base = ("/Users/tomatron/__music/_Collabs/AtomicPines/"
+                "__MergeArrangements/")
+        a = base + "AtomicPines_Arrangements Project/AtomicPines_Arrangements.als"
+        b = (base + "AtomicPines_EP_UpdatedToMerge Project/"
+             "AtomicPines_EP_UpdatedToMerge.als")
+        out = base + "AtomicPines_Arrangements Project/AtomicPines_MERGED.als"
+        merge(a, b, out)
+        sys.exit(0)
     if len(sys.argv) > 1 and sys.argv[1] == "--remap-selftest":
         base = ("/Users/tomatron/__music/_Collabs/AtomicPines/"
                 "__MergeArrangements/")

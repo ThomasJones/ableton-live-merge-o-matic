@@ -73,7 +73,121 @@ def check_sends_unused(doc: als.AlsDoc) -> dict:
     }
 
 
+# --- Tier 1: structural / load-safety ------------------------------------
+
+def check_reparse(path: str) -> tuple[bool, str]:
+    """Output decompresses + parses as well-formed XML."""
+    try:
+        als.load(path, check_version=False)
+        return True, "re-parses after gzip round-trip"
+    except Exception as e:  # noqa: BLE001
+        return False, f"re-parse failed: {e}"
+
+
+def check_version(doc: als.AlsDoc) -> tuple[bool, str]:
+    try:
+        als.assert_version(doc)
+        return True, f"version OK ({doc.creator})"
+    except ValueError as e:
+        return False, str(e)
+
+
+def check_no_dup_ids(doc: als.AlsDoc) -> tuple[bool, str]:
+    """No duplicate Ids within either real namespace (pointee, track).
+
+    Other @Id (clips, events, warp markers) are intentionally non-unique and
+    are not checked."""
+    import merge
+    msgs = []
+    ok = True
+    for name, getter in (("pointee", merge.pointee_def_ids),
+                         ("track", merge.track_def_ids)):
+        # getter returns a set, so re-collect with duplicates to detect them.
+        ids: list[int] = []
+        for el in doc.root.iter():
+            if name == "pointee" and merge.is_pointee_def_tag(el.tag) \
+                    and "Id" in el.attrib:
+                ids.append(int(el.attrib["Id"]))
+            elif name == "track" and el.tag in merge.TRACK_DEF_TAGS \
+                    and "Id" in el.attrib:
+                ids.append(int(el.attrib["Id"]))
+        dups = {i for i in ids if ids.count(i) > 1} if len(ids) < 50000 else \
+            _dups_fast(ids)
+        if dups:
+            ok = False
+            msgs.append(f"{name}: {len(dups)} duplicate ids e.g. {sorted(dups)[:5]}")
+        else:
+            msgs.append(f"{name}: {len(ids)} ids unique")
+    return ok, "; ".join(msgs)
+
+
+def _dups_fast(ids: list[int]) -> set[int]:
+    seen: set[int] = set()
+    dups: set[int] = set()
+    for i in ids:
+        if i in seen:
+            dups.add(i)
+        seen.add(i)
+    return dups
+
+
+def check_no_dangling(doc: als.AlsDoc) -> tuple[bool, str]:
+    """Every pointee/track reference resolves to a definition."""
+    import merge
+    bad_p = merge.unresolved_pointee_refs(doc)
+    bad_t = merge.unresolved_track_refs(doc)
+    if bad_p or bad_t:
+        return False, f"dangling pointee={bad_p[:5]} track={bad_t[:5]}"
+    return True, "all pointee + track references resolve"
+
+
+def check_watermark(doc: als.AlsDoc) -> tuple[bool, str]:
+    """NextPointeeId strictly greater than every used pointee id."""
+    import merge
+    nxt = int(doc.liveset.find("NextPointeeId").get("Value"))
+    pmax = max(merge.pointee_def_ids(doc))
+    if nxt > pmax:
+        return True, f"NextPointeeId={nxt} > max pointee id={pmax}"
+    return False, f"NextPointeeId={nxt} NOT above max pointee id={pmax}"
+
+
+def check_send_uniformity(doc: als.AlsDoc) -> tuple[bool, str]:
+    """Every non-return track has the same number of send holders = #returns."""
+    returns = [t for t in doc.tracks if t.tag == "ReturnTrack"]
+    n_ret = len(returns)
+    bad = []
+    for t in doc.tracks:
+        if t.tag == "ReturnTrack":
+            continue
+        n = len(t.findall("DeviceChain/Mixer/Sends/TrackSendHolder"))
+        if n != n_ret:
+            bad.append(n)
+    if bad:
+        return False, f"{len(bad)} tracks have != {n_ret} sends"
+    return True, f"all non-return tracks have {n_ret} sends (#returns={n_ret})"
+
+
+def tier1(path: str) -> bool:
+    print(f"# Tier 1 validation: {path}")
+    ok, msg = check_reparse(path)
+    print(f"  [{'PASS' if ok else 'FAIL'}] reparse: {msg}")
+    if not ok:
+        return False
+    doc = als.load(path, check_version=False)
+    all_ok = ok
+    for fn in (check_version, check_no_dup_ids, check_no_dangling,
+               check_watermark, check_send_uniformity):
+        ok, msg = fn(doc)
+        all_ok = all_ok and ok
+        print(f"  [{'PASS' if ok else 'FAIL'}] {fn.__name__}: {msg}")
+    print(f"  => TIER 1 {'PASS' if all_ok else 'FAIL'}")
+    return all_ok
+
+
 if __name__ == "__main__":
+    if len(sys.argv) > 1 and sys.argv[1] == "--tier1":
+        ok = all(tier1(p) for p in sys.argv[2:])
+        sys.exit(0 if ok else 1)
     for p in sys.argv[1:]:
         doc = als.load(p, check_version=False)
         r = check_sends_unused(doc)
