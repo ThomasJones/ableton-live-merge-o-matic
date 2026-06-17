@@ -1,0 +1,255 @@
+"""
+merge.py — merge two Live 11.3.4 sets along the arrangement timeline.
+
+Built incrementally. Functions land here in dependency order:
+
+    arrangement_length(doc) -> OFFSET     [this step]
+    shift_times(doc_b, offset)            [next]
+    remap_ids(doc_b, base)
+    graft(doc_a, doc_b)
+    merge(path_a, path_b, out_path)
+
+Everything operates on als.AlsDoc trees. Nothing writes to disk except the
+final merge(), which always writes a NEW file.
+
+Time model: arrangement positions are in *beats* (quarter-note beats), the
+same unit used by clip CurrentStart/CurrentEnd, automation event Time, and
+locator Time. The `-63072000` sentinel ("before the start") is NOT a real
+time and must never be treated as one.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from xml.etree import ElementTree as ET
+
+import als
+
+SENTINEL_TIME = -63072000.0
+
+# The Main-track automation envelope whose target is the global time signature.
+TIME_SIG_POINTEE_ID = 10
+TEMPO_POINTEE_ID = 8
+
+
+# --- time-signature helpers ----------------------------------------------
+
+def decode_time_sig(enum_value: int) -> tuple[int, int]:
+    """Decode Live's time-signature enum into (numerator, denominator).
+
+    Live encodes a time signature as a single integer:
+        numerator   = value % 99 + 1
+        denominator = 2 ** (value // 99)
+    Verified against this project: 201 -> 4/4, 303 -> 7/8.
+    """
+    numerator = enum_value % 99 + 1
+    denominator = 2 ** (enum_value // 99)
+    return numerator, denominator
+
+
+def bar_length_beats(enum_value: int) -> float:
+    """Length of one bar, in quarter-note beats, for a time-sig enum value.
+
+    e.g. 4/4 -> 4.0 beats, 7/8 -> 3.5 beats, 6/8 -> 3.0 beats.
+    """
+    num, den = decode_time_sig(enum_value)
+    return num * 4.0 / den
+
+
+def time_sig_events(doc: als.AlsDoc) -> list[tuple[float, int]]:
+    """Return (time, enum_value) for the Main-track time-sig envelope.
+
+    Sorted by time, sentinel excluded. Empty if no such envelope.
+    """
+    out: list[tuple[float, int]] = []
+    for env in doc.master_track.findall(
+        "AutomationEnvelopes/Envelopes/AutomationEnvelope"
+    ):
+        pointee = env.find("EnvelopeTarget/PointeeId")
+        if pointee is None or pointee.get("Value") != str(TIME_SIG_POINTEE_ID):
+            continue
+        for ev in env.findall("Automation/Events/*"):
+            t = float(ev.get("Time"))
+            if t == SENTINEL_TIME:
+                continue
+            out.append((t, int(float(ev.get("Value")))))
+    out.sort(key=lambda x: x[0])
+    return out
+
+
+def bar_at_beat(doc: als.AlsDoc, beat: float) -> float:
+    """Convert a beat position to a Live bar number (1-based downbeat count).
+
+    Walks the time-sig map so meter changes are honored: stretches of shorter
+    bars (e.g. 7/8) accumulate more bars per beat than 4/4 does. This is why a
+    naive `beat/4 + 1` undercounts when the song uses odd meters.
+
+    Returns a float; an exact downbeat lands on a whole number.
+    """
+    events = time_sig_events(doc)
+    if not events:
+        return beat / 4.0 + 1.0
+    bars = 0.0
+    prev_t = 0.0
+    prev_meter = events[0][1]
+    for t, val in events:
+        if t >= beat:
+            break
+        seg = t - prev_t
+        if seg > 0:
+            bars += seg / bar_length_beats(prev_meter)
+        prev_t = t
+        prev_meter = val
+    if beat > prev_t:
+        bars += (beat - prev_t) / bar_length_beats(prev_meter)
+    return bars + 1.0
+
+
+def clip_ends(doc: als.AlsDoc) -> list[tuple[float, str, str]]:
+    """All arrangement clip ends as (CurrentEnd_beats, tag, name), desc sorted."""
+    out: list[tuple[float, str, str]] = []
+    for clip in doc.root.iter():
+        if clip.tag in ("MidiClip", "AudioClip"):
+            ce = clip.find("CurrentEnd")
+            if ce is None:
+                continue
+            nm = clip.find("Name")
+            name = nm.get("Value", "") if nm is not None else ""
+            out.append((float(ce.get("Value")), clip.tag, name))
+    out.sort(reverse=True)
+    return out
+
+
+def time_sig_at(doc: als.AlsDoc, beat: float) -> int:
+    """The time-sig enum value in effect at `beat` (last change at/before it).
+
+    Falls back to 201 (4/4) if there are no time-sig events at all.
+    """
+    events = time_sig_events(doc)
+    current = 201
+    for t, val in events:
+        if t <= beat:
+            current = val
+        else:
+            break
+    return current
+
+
+# --- raw end / OFFSET -----------------------------------------------------
+
+def max_clip_end(doc: als.AlsDoc) -> float:
+    """Largest CurrentEnd across all arrangement clips (Midi + Audio)."""
+    best = 0.0
+    for clip in doc.root.iter():
+        if clip.tag in ("MidiClip", "AudioClip"):
+            ce = clip.find("CurrentEnd")
+            if ce is not None:
+                best = max(best, float(ce.get("Value")))
+    return best
+
+
+def max_automation_time(doc: als.AlsDoc) -> float:
+    """Largest non-sentinel automation event Time anywhere in the doc."""
+    best = 0.0
+    for ev in doc.root.iter():
+        if ev.tag in ("FloatEvent", "EnumEvent", "BoolEvent"):
+            t = ev.get("Time")
+            if t is None:
+                continue
+            tv = float(t)
+            if tv != SENTINEL_TIME:
+                best = max(best, tv)
+    return best
+
+
+def max_locator_time(doc: als.AlsDoc) -> float:
+    """Largest locator Time."""
+    best = 0.0
+    for loc in doc.locators.findall("Locators/Locator"):
+        t = loc.find("Time")
+        if t is not None:
+            best = max(best, float(t.get("Value")))
+    return best
+
+
+@dataclass
+class LengthReport:
+    raw_end: float          # max across clips/automation/locators
+    driver: str             # which source produced raw_end
+    last_tsig_change: float  # beat of last time-sig change at/before raw_end
+    bar_beats: float        # bar length at the end (beats)
+    offset: float           # raw_end rounded UP to a bar boundary
+
+
+def arrangement_length(doc: als.AlsDoc) -> LengthReport:
+    """Compute OFFSET = A's end rounded up to the next bar downbeat.
+
+    raw_end = max(clip ends, automation times, locator times). The bar grid is
+    measured from the last time-sig change at/before raw_end, so rounding lands
+    on a true downbeat even when the meter changes late in the song.
+    """
+    clip_end = max_clip_end(doc)
+    auto_end = max_automation_time(doc)
+    loc_end = max_locator_time(doc)
+    raw_end = max(clip_end, auto_end, loc_end)
+    driver = {clip_end: "clip", auto_end: "automation", loc_end: "locator"}[raw_end]
+
+    tsig_val = time_sig_at(doc, raw_end)
+    bar_beats = bar_length_beats(tsig_val)
+
+    # Bars are counted from the last time-sig change at/before raw_end.
+    events = time_sig_events(doc)
+    last_change = 0.0
+    for t, _ in events:
+        if t <= raw_end:
+            last_change = t
+        else:
+            break
+
+    bars_past = (raw_end - last_change) / bar_beats
+    offset = last_change + math.ceil(bars_past) * bar_beats
+    # If raw_end already sits exactly on a downbeat, math.ceil keeps it; but if
+    # it equals last_change (zero-length), still give B a clean start bar.
+    if offset <= raw_end:
+        offset = last_change + (math.floor(bars_past) + 1) * bar_beats
+
+    return LengthReport(
+        raw_end=raw_end,
+        driver=driver,
+        last_tsig_change=last_change,
+        bar_beats=bar_beats,
+        offset=offset,
+    )
+
+
+if __name__ == "__main__":
+    import sys
+    path = sys.argv[1] if len(sys.argv) > 1 else (
+        "/Users/tomatron/__music/_Collabs/AtomicPines/__MergeArrangements/"
+        "AtomicPines_Arrangements Project/AtomicPines_Arrangements.als"
+    )
+    doc = als.load(path, check_version=False)
+    r = arrangement_length(doc)
+    num, den = decode_time_sig(time_sig_at(doc, r.raw_end))
+    print(f"File         : {path}")
+    print(f"raw_end      : {r.raw_end}  (driven by: {r.driver})")
+    print(f"  max clip end      : {max_clip_end(doc)}")
+    print(f"  max automation    : {max_automation_time(doc)}")
+    print(f"  max locator       : {max_locator_time(doc)}")
+    print(f"end time-sig : {num}/{den}  (bar = {r.bar_beats} beats)")
+    print(f"last tsig chg: beat {r.last_tsig_change}")
+    print(f"OFFSET       : {r.offset}  (B will start here)")
+    print()
+    from collections import Counter
+    events = time_sig_events(doc)
+    meters = Counter(decode_time_sig(v) for _, v in events)
+    print(f"time-sig changes: {len(events)}   meters used: "
+          f"{ {f'{n}/{d}': c for (n, d), c in meters.items()} }")
+    print(f"raw_end bar (naive beats/4) : {r.raw_end / 4 + 1:.1f}")
+    print(f"raw_end bar (tsig-aware)    : {bar_at_beat(doc, r.raw_end):.1f}")
+    print(f"OFFSET  bar (tsig-aware)    : {bar_at_beat(doc, r.offset):.1f}")
+    print()
+    print("top clip ends (beat / tsig-aware bar / type / name):")
+    for end, tag, name in clip_ends(doc)[:8]:
+        print(f"  {end:10.2f}  bar {bar_at_beat(doc, end):8.1f}  {tag:9s} {name[:30]!r}")
