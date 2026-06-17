@@ -39,22 +39,32 @@ class AttrChange:
     examples: list[tuple[str, str]] = field(default_factory=list)  # (old,new)
 
 
-def diff(path_a: str, path_b: str) -> None:
-    doc_a = als.load(path_a, check_version=False)
-    doc_b = als.load(path_b, check_version=False)
+# Fields Ableton churns on save that are NOT part of an arrangement shift:
+# renumbered IDs, view/UI state, and sample paths (change only on Save-As).
+# Useful as an `ignore` set when validating that OUR shift matches Live's.
+CHURN_ATTRS: set[tuple[str, str]] = {
+    ("WarpMarker", "Id"), ("FloatEvent", "Id"), ("EnumEvent", "Id"),
+    ("FileRef", "Id"), ("Path", "Value"), ("RelativePath", "Value"),
+    ("CurrentZoom", "Value"), ("AnchorTime", "Value"), ("CurrentTime", "Value"),
+    ("OtherTime", "Value"), ("ScrollerPos", "Y"), ("ScrollerPos", "X"),
+    ("HighlightedTrackIndex", "Value"), ("IsContentSelectedInDocument", "Value"),
+    ("LastSelectedClipEnvelopeIndex", "Value"), ("FadeInLength", "Value"),
+}
 
+
+def diff_docs(
+    doc_a: als.AlsDoc,
+    doc_b: als.AlsDoc,
+    ignore: set[tuple[str, str]] | None = None,
+) -> tuple[dict[tuple[str, str], AttrChange], int, tuple[int, int]]:
+    """Diff two loaded trees by parallel walk.
+
+    Returns (changes, tag_mismatch, (n_a, n_b)). `ignore` is a set of
+    (tag, attr) pairs to skip — e.g. CHURN_ATTRS to see only the real shift.
+    """
+    ignore = ignore or set()
     a_elems = list(doc_a.root.iter())
     b_elems = list(doc_b.root.iter())
-
-    print(f"# alsdiff")
-    print(f"  A: {path_a}")
-    print(f"  B: {path_b}")
-    print(f"  element count A={len(a_elems)} B={len(b_elems)}")
-    if len(a_elems) != len(b_elems):
-        print("  !! element counts differ — structure changed, parallel walk "
-              "may misalign. Showing what aligns until first divergence.")
-
-    # (tag, attr) -> AttrChange
     changes: dict[tuple[str, str], AttrChange] = defaultdict(AttrChange)
     tag_mismatch = 0
 
@@ -64,6 +74,8 @@ def diff(path_a: str, path_b: str) -> None:
             continue
         keys = set(ea.attrib) | set(eb.attrib)
         for k in keys:
+            if (ea.tag, k) in ignore:
+                continue
             va = ea.attrib.get(k)
             vb = eb.attrib.get(k)
             if va == vb:
@@ -77,12 +89,12 @@ def diff(path_a: str, path_b: str) -> None:
                 ch.nonnum += 1
             if len(ch.examples) < 3:
                 ch.examples.append((va, vb))
+    return changes, tag_mismatch, (len(a_elems), len(b_elems))
 
-    if tag_mismatch:
-        print(f"  !! {tag_mismatch} tag mismatches during parallel walk")
 
+def print_changes(changes: dict[tuple[str, str], AttrChange]) -> None:
     print(f"\n## Changed (tag, attribute) pairs: {len(changes)}\n")
-    # Sort: numeric-shift fields first, by count desc
+
     def sortkey(item):
         (tag, attr), ch = item
         return (-ch.count, tag, attr)
@@ -98,6 +110,27 @@ def diff(path_a: str, path_b: str) -> None:
         if ch.nonnum:
             for old, new in ch.examples:
                 print(f"        e.g. {old!r} -> {new!r}")
+
+
+def diff(path_a: str, path_b: str) -> None:
+    doc_a = als.load(path_a, check_version=False)
+    doc_b = als.load(path_b, check_version=False)
+
+    a_elems = list(doc_a.root.iter())
+    b_elems = list(doc_b.root.iter())
+
+    print(f"# alsdiff")
+    print(f"  A: {path_a}")
+    print(f"  B: {path_b}")
+    print(f"  element count A={len(a_elems)} B={len(b_elems)}")
+    if len(a_elems) != len(b_elems):
+        print("  !! element counts differ — structure changed, parallel walk "
+              "may misalign. Showing what aligns until first divergence.")
+
+    changes, tag_mismatch, _ = diff_docs(doc_a, doc_b)
+    if tag_mismatch:
+        print(f"  !! {tag_mismatch} tag mismatches during parallel walk")
+    print_changes(changes)
 
 
 if __name__ == "__main__":

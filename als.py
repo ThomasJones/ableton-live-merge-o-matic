@@ -103,3 +103,16 @@ def save(doc: AlsDoc, out_path: str) -> None:
     xml_bytes = ET.tostring(doc.root, encoding="utf-8", xml_declaration=True)
     with gzip.open(out_path, "wb") as f:
         f.write(xml_bytes)
+
+
+def out_path_for(input_path: str, suffix: str = "_MERGED") -> str:
+    """Build a sibling output path with a consistent suffix.
+
+    e.g. ".../Foo.als" + "_MERGED" -> ".../Foo_MERGED.als". Never returns the
+    input path; `save` additionally refuses to overwrite an input.
+    """
+    if input_path.endswith(".als"):
+        stem = input_path[: -len(".als")]
+    else:
+        stem = input_path
+    return f"{stem}{suffix}.als"

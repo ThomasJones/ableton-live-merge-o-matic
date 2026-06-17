@@ -180,11 +180,42 @@ def probe_time_fields(path: str) -> None:
         print(f"  {tag}: {n}")
 
 
+def show_path(path: str, xpath: str, depth: int = 1) -> None:
+    """Dump the element(s) at an ElementTree xpath (relative to LiveSet),
+    listing each match's attributes and its children to `depth` levels.
+
+    Handy for confirming exact schema paths, e.g.:
+        show_path(p, "Transport")          # Transport's children
+        show_path(p, "Transport/Loop", 2)  # the loop subtree
+    """
+    doc = als.load(path, check_version=False)
+    matches = doc.liveset.findall(xpath)
+    print(f"# show {xpath!r} -> {len(matches)} match(es) in {path}\n")
+
+    def walk(el: ET.Element, d: int, indent: str) -> None:
+        attrs = " ".join(f'{k}={v!r}' for k, v in el.attrib.items())
+        print(f"{indent}<{el.tag}{(' ' + attrs) if attrs else ''}>")
+        if d > 0:
+            for c in el:
+                walk(c, d - 1, indent + "  ")
+
+    for m in matches:
+        walk(m, depth, "  ")
+
+
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         print(__doc__)
         sys.exit(1)
-    if sys.argv[1] == "--probe-time":
+    if sys.argv[1] == "--show":
+        # --show <xpath> <file> [depth]
+        xpath = sys.argv[2]
+        depth = int(sys.argv[-1]) if sys.argv[-1].isdigit() else 1
+        files = [a for a in sys.argv[3:] if not a.isdigit()]
+        for p in files:
+            show_path(p, xpath, depth)
+            print()
+    elif sys.argv[1] == "--probe-time":
         for p in sys.argv[2:]:
             probe_time_fields(p)
             print()

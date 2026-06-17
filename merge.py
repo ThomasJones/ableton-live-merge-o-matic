@@ -223,8 +223,120 @@ def arrangement_length(doc: als.AlsDoc) -> LengthReport:
     )
 
 
+# --- shift B onto the merged timeline ------------------------------------
+
+def _shift_attr(el: ET.Element, attr: str, offset: float) -> int:
+    """Add offset to a numeric attribute, preserving int-vs-float formatting.
+
+    Skips the sentinel and any missing/non-numeric value. Returns 1 if shifted.
+    """
+    v = el.get(attr)
+    if v is None:
+        return 0
+    try:
+        fv = float(v)
+    except ValueError:
+        return 0
+    if fv == SENTINEL_TIME:
+        return 0
+    nv = fv + offset
+    el.set(attr, str(int(nv)) if nv == int(nv) else repr(nv))
+    return 1
+
+
+def shift_times(doc: als.AlsDoc, offset: float) -> dict[str, int]:
+    """Shift every arrangement-timeline position in `doc` by `offset` beats.
+
+    Mutates the tree in place. The exact field set is the one Ableton itself
+    shifts on Insert Silence (derived via the alsdiff oracle):
+
+      - clip position attribute: AudioClip/@Time, MidiClip/@Time
+      - clip bounds: CurrentStart/@Value, CurrentEnd/@Value
+      - ARRANGEMENT automation event Times (FloatEvent/EnumEvent/BoolEvent NOT
+        inside a clip) — clip-internal envelopes are clip-relative, left alone
+      - locator Time/@Value
+      - the transport arrangement-loop LoopStart/@Value
+
+    Never touches: clip-internal envelope events, warp markers, MIDI notes,
+    IDs, view state, or sample paths. Returns a per-category count.
+    """
+    parent = {child: p for p in doc.root.iter() for child in p}
+
+    def in_clip(el: ET.Element) -> bool:
+        cur = parent.get(el)
+        while cur is not None:
+            if cur.tag in ("AudioClip", "MidiClip"):
+                return True
+            cur = parent.get(cur)
+        return False
+
+    counts = {"clip_pos": 0, "clip_bounds": 0, "automation": 0,
+              "locators": 0, "loop": 0}
+
+    for el in doc.root.iter():
+        tag = el.tag
+        if tag in ("AudioClip", "MidiClip"):
+            counts["clip_pos"] += _shift_attr(el, "Time", offset)
+        elif tag in ("CurrentStart", "CurrentEnd"):
+            counts["clip_bounds"] += _shift_attr(el, "Value", offset)
+        elif tag in ("FloatEvent", "EnumEvent", "BoolEvent"):
+            if not in_clip(el):
+                counts["automation"] += _shift_attr(el, "Time", offset)
+
+    for loc in doc.locators.findall("Locators/Locator"):
+        t = loc.find("Time")
+        if t is not None:
+            counts["locators"] += _shift_attr(t, "Value", offset)
+
+    transport = doc.transport
+    if transport is not None:
+        ls = transport.find("LoopStart")
+        if ls is not None:
+            counts["loop"] += _shift_attr(ls, "Value", offset)
+
+    return counts
+
+
+def oracle_check(orig_b: str, silence_b: str, inserted_beats: float) -> bool:
+    """Prove shift_times matches Live: shift orig_b by inserted_beats in memory
+    and diff against the Insert-Silence file. Pass = no musical-field deltas.
+    """
+    import alsdiff
+
+    doc = als.load(orig_b, check_version=False)
+    oracle = als.load(silence_b, check_version=False)
+    counts = shift_times(doc, inserted_beats)
+    print(f"shift_times applied (+{inserted_beats}): {counts}  "
+          f"total={sum(counts.values())}")
+
+    changes, tag_mismatch, (na, nb) = alsdiff.diff_docs(
+        doc, oracle, ignore=alsdiff.CHURN_ATTRS
+    )
+    print(f"element counts: ours={na} oracle={nb}, tag_mismatch={tag_mismatch}")
+
+    # Ignore near-zero float deltas (formatting/precision noise).
+    musical = {k: v for k, v in changes.items()
+               if any(abs(d) > 1e-6 for d in v.deltas) or v.nonnum}
+    if not musical and not tag_mismatch and na == nb:
+        print("ORACLE PASS: our shift reproduces Ableton's Insert Silence "
+              "(ignoring ID/view/path churn).")
+        return True
+    print("ORACLE FAIL: residual differences vs Ableton:")
+    alsdiff.print_changes(musical or changes)
+    return False
+
+
 if __name__ == "__main__":
     import sys
+    if len(sys.argv) > 1 and sys.argv[1] == "--oracle":
+        base = ("/Users/tomatron/__music/_Collabs/AtomicPines/"
+                "__MergeArrangements/AtomicPines_EP_UpdatedToMerge Project/")
+        ok = oracle_check(
+            base + "AtomicPines_EP_UpdatedToMerge.als",
+            base + "AtomicPines_EP_UpdatedToMerge_WithSilence.als",
+            64.0,
+        )
+        sys.exit(0 if ok else 1)
     path = sys.argv[1] if len(sys.argv) > 1 else (
         "/Users/tomatron/__music/_Collabs/AtomicPines/__MergeArrangements/"
         "AtomicPines_Arrangements Project/AtomicPines_Arrangements.als"
