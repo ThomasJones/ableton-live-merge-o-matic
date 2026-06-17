@@ -134,6 +134,38 @@ Live. Split into three tiers.
 
 Build tiers 1 first (they gate "will it load at all"), then 2, then 3.
 
+## Schema rules learned (Live 11.3.x) — confirmed, not assumed
+
+Full detail in `README.md`. The load-or-break essentials:
+
+- **Global data**: tempo = Master envelope `PointeeId=8` (FloatEvent BPM);
+  time-sig = Master envelope `PointeeId=10` (EnumEvent; `num=v%99+1`,
+  `den=2**(v//99)`); locators = global `Locators/Locator`. `-63072000` is the
+  "before-start" sentinel — never shift it.
+- **Shift only arrangement-timeline times** (clip `@Time`, `CurrentStart/End`,
+  arrangement — not clip-internal — `Float/Enum/BoolEvent @Time`, locator
+  `Time`, transport `LoopStart`). Verified to exactly match Ableton's own
+  "Insert Silence" via the `alsdiff` oracle. Leave clip-internal events, warp
+  markers, MIDI notes, IDs, view state, and sample paths alone.
+- **`@Id` is NOT globally unique.** Remap only the two overlapping namespaces:
+  pointee/automation (`AutomationTarget`/`ModulationTarget`/`*ModulationTarget`/
+  `Pointee`/`ControllerTargets.*`, ref by `PointeeId`/`@TargetId`, watermark
+  `NextPointeeId`) and track (`@Id`, ref by `TrackGroupId`). Per **tag**, not
+  per value. Do not touch `LomId`(=0), `GrooveId`(=-1), `TimeSignatureId`(enum),
+  `ParameterId`(plugin index), or clip/event/warp/take ids.
+- **Two Live load-rejections to prevent** (each cost a real error):
+  1. *"non unique list ids"* — child `@Id`s must be unique within a list;
+     renumber appended locators.
+  2. *"slot count mismatch"* — every per-scene slot list (MainSequencer +
+     FreezeSequencer + each rack-chain `ClipSlotList`, and group
+     `Slots/GroupTrackSlot`) must hold **0 or exactly #scenes** entries; pad
+     every non-empty one to the merged scene count.
+- **Returns/sends**: sends were unused, so keep A's 2 returns, drop B's, skip
+  send normalization.
+- **Method that caught two false positives**: run every Tier-1 check against the
+  **input** files too — they're known-good, so anything that flags them is a
+  wrong assumption.
+
 ## Working method
 
 1. **First step before writing merge logic**: unzip ONE `.als` and read its
