@@ -1,4 +1,4 @@
-# Ableton Live Mergomatic
+# Ableton Live Merge-O-Matic
 
 Merge two Ableton Live 11 sets along the arrangement timeline: append Project
 **B**'s arrangement after Project **A**'s, preserving the global data Ableton's
