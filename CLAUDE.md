@@ -158,3 +158,9 @@ Secondary project, to be copied at the 'end' of the primary project:
 ```txt
 /Users/tomatron/__music/_Collabs/AtomicPines/__MergeArrangements/AtomicPines_EP_UpdatedToMerge Project/AtomicPines_EP_UpdatedToMerge.als
 ```
+
+Secondary project with 16 bars added, as a reference to understand the offsets required.
+
+```txt
+/Users/tomatron/__music/_Collabs/AtomicPines/__MergeArrangements/AtomicPines_EP_UpdatedToMerge Project/AtomicPines_EP_UpdatedToMerge_WithSilence.als
+```

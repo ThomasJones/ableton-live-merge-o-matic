@@ -110,10 +110,85 @@ def report(path: str) -> None:
         print(f"  {n:3d} tracks have {length} sends")
 
 
+def probe_time_fields(path: str) -> None:
+    """Map where time-bearing nodes live: arrangement-timeline vs clip-internal.
+
+    Critical for shift_times: arrangement automation event Times must be
+    shifted by OFFSET, but clip-INTERNAL envelope event Times are clip-relative
+    and must NOT be. This walks the tree tracking whether each automation
+    Events container is inside a Clip or not.
+    """
+    doc = als.load(path, check_version=False)
+    print(f"# time-field probe: {path}\n")
+
+    # Classify every automation Events container by whether a Clip is an
+    # ancestor. ElementTree has no parent pointers, so build a child->parent map.
+    parent = {child: p for p in doc.root.iter() for child in p}
+
+    def has_clip_ancestor(el: ET.Element) -> bool:
+        cur = parent.get(el)
+        while cur is not None:
+            if cur.tag in ("MidiClip", "AudioClip"):
+                return True
+            cur = parent.get(cur)
+        return False
+
+    arr_events = clip_events = 0
+    arr_max = clip_max = 0.0
+    SENT = -63072000.0
+    for ev in doc.root.iter():
+        if ev.tag not in ("FloatEvent", "EnumEvent", "BoolEvent"):
+            continue
+        t = ev.get("Time")
+        if t is None:
+            continue
+        tv = float(t)
+        if has_clip_ancestor(ev):
+            clip_events += 1
+            if tv != SENT:
+                clip_max = max(clip_max, tv)
+        else:
+            arr_events += 1
+            if tv != SENT:
+                arr_max = max(arr_max, tv)
+
+    print("## Automation event Times")
+    print(f"  ARRANGEMENT-level (SHIFT these): {arr_events} events, "
+          f"max non-sentinel Time = {arr_max}")
+    print(f"  clip-internal (DO NOT shift)   : {clip_events} events, "
+          f"max non-sentinel Time = {clip_max}")
+
+    # Clip position fields
+    clips = [e for e in doc.root.iter() if e.tag in ("MidiClip", "AudioClip")]
+    print(f"\n## Arrangement clips: {len(clips)} (shift CurrentStart/CurrentEnd)")
+    starts = [float(c.find('CurrentStart').get('Value')) for c in clips
+              if c.find('CurrentStart') is not None]
+    if starts:
+        print(f"  CurrentStart range: {min(starts)} .. {max(starts)}")
+
+    # Locators
+    locs = doc.locators.findall("Locators/Locator")
+    print(f"\n## Locators: {len(locs)} (shift Time)")
+
+    # Other suspicious arrangement-time fields to be aware of
+    print("\n## Other time-ish fields present (review, mostly clip-internal):")
+    interesting = ["LoopStart", "LoopEnd", "StartRelative", "HiddenLoopStart",
+                   "HiddenLoopEnd", "OutMarker", "WarpMarker"]
+    from collections import Counter
+    seen = Counter(e.tag for e in doc.root.iter() if e.tag in interesting)
+    for tag, n in seen.most_common():
+        print(f"  {tag}: {n}")
+
+
 if __name__ == "__main__":
     if len(sys.argv) < 2:
         print(__doc__)
         sys.exit(1)
-    for p in sys.argv[1:]:
-        report(p)
-        print()
+    if sys.argv[1] == "--probe-time":
+        for p in sys.argv[2:]:
+            probe_time_fields(p)
+            print()
+    else:
+        for p in sys.argv[1:]:
+            report(p)
+            print()
