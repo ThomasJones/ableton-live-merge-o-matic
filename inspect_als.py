@@ -301,6 +301,67 @@ def probe_ids(path: str) -> None:
     print(f"  max referenced Id: {max(all_ref) if all_ref else None}")
 
 
+def probe_clipslotlists(path: str) -> None:
+    """For a VALID set (e.g. A), learn which ClipSlotLists equal the scene count
+    and which don't, grouped by their parent/grandparent context. Tells us the
+    real rule for which slot lists must be padded on merge."""
+    from collections import Counter
+    doc = als.load(path, check_version=False)
+    parent = {c: p for p in doc.root.iter() for c in p}
+    n_scenes = len(doc.liveset.findall("Scenes/Scene"))
+    print(f"# ClipSlotList contexts: {path}  (scenes={n_scenes})\n")
+
+    ctx = Counter()       # (grandparent/parent, ==scenes?) -> n
+    exceptions = Counter()  # context -> count value, for non-scene lists
+    for csl in doc.root.iter("ClipSlotList"):
+        n = len(csl.findall("ClipSlot"))
+        p = parent.get(csl)
+        gp = parent.get(p) if p is not None else None
+        key = f"{gp.tag if gp is not None else '?'}/{p.tag if p is not None else '?'}"
+        ctx[(key, n == n_scenes)] += 1
+        if n != n_scenes:
+            exceptions[(key, n)] += 1
+
+    print("## by context (matches scene count?)")
+    for (key, matches), n in sorted(ctx.items()):
+        print(f"  {key:48s} ==scenes={matches}  x{n}")
+    if exceptions:
+        print("\n## non-scene ClipSlotLists (context -> their count)")
+        for (key, val), n in sorted(exceptions.items()):
+            print(f"  {key:48s} count={val}  x{n}")
+
+
+def probe_slots(path: str) -> None:
+    """Per-track counts of every *Slot list, vs scene count. A merge must give
+    each track the same per-scene slot counts a valid set (like A) has. Compare
+    A and the merged output to find which slot list is still mismatched."""
+    from collections import Counter, defaultdict
+    doc = als.load(path, check_version=False)
+    n_scenes = len(doc.liveset.findall("Scenes/Scene"))
+    print(f"# slot probe: {path}")
+    print(f"  scenes: {n_scenes}\n")
+
+    # Find every tag ending in 'Slot' that appears under tracks, and count per
+    # track, grouped by track tag.
+    by_tracktag: dict[str, dict[str, list[int]]] = defaultdict(
+        lambda: defaultdict(list))
+    for t in doc.tracks:
+        counts: Counter = Counter()
+        for el in t.iter():
+            if el.tag.endswith("Slot"):
+                counts[el.tag] += 1
+        for slot_tag in ("ClipSlot", "GroupTrackSlot", "Slot"):
+            by_tracktag[t.tag][slot_tag].append(counts.get(slot_tag, 0))
+
+    for ttag, slotmap in by_tracktag.items():
+        print(f"  {ttag}:")
+        for slot_tag, counts in slotmap.items():
+            dist = dict(Counter(counts))
+            flag = "" if all(c in (0, n_scenes) for c in counts) else "  <-- MISMATCH"
+            print(f"    {slot_tag:16s} {dist}{flag}")
+    print()
+
+
 def find_path_to(path: str, tag: str) -> None:
     """Report the ancestry path of the first element with `tag`, and how many
     such elements sit under each enclosing top-level track. Used to locate the
@@ -368,6 +429,12 @@ if __name__ == "__main__":
         for p in files:
             show_path(p, xpath, depth)
             print()
+    elif sys.argv[1] == "--probe-csl":
+        for p in sys.argv[2:]:
+            probe_clipslotlists(p)
+    elif sys.argv[1] == "--probe-slots":
+        for p in sys.argv[2:]:
+            probe_slots(p)
     elif sys.argv[1] == "--find-path":
         # --find-path <tag> <file...>
         tag = sys.argv[2]

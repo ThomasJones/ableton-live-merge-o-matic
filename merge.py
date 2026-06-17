@@ -544,37 +544,37 @@ def _fmt_num(x: float) -> str:
     return str(int(x)) if x == int(x) else repr(x)
 
 
-# Per-scene session-slot containers: (container xpath, slot tag) by track tag.
-_SLOT_LISTS = {
-    "AudioTrack": ("DeviceChain/MainSequencer/ClipSlotList", "ClipSlot"),
-    "MidiTrack": ("DeviceChain/MainSequencer/ClipSlotList", "ClipSlot"),
-    "GroupTrack": ("Slots", "GroupTrackSlot"),
-}
+def _pad_slot_container(container: ET.Element, slot_tag: str,
+                        n_scenes: int) -> int:
+    """Pad one slot container up to n_scenes by cloning its last slot stub, then
+    renumber the slot Ids 0..n-1. Returns slots added."""
+    slots = container.findall(slot_tag)
+    if not slots:
+        return 0
+    added = 0
+    if len(slots) < n_scenes:
+        template = slots[-1]
+        for _ in range(n_scenes - len(slots)):
+            container.append(copy.deepcopy(template))
+            added += 1
+    for i, s in enumerate(container.findall(slot_tag)):
+        s.set("Id", str(i))
+    return added
 
 
 def _pad_track_slots(track: ET.Element, n_scenes: int) -> int:
-    """Pad a track's session-slot list up to n_scenes by cloning its last empty
-    slot. Live requires exactly one slot per Scene on every track. Returns the
-    number of slots added."""
-    spec = _SLOT_LISTS.get(track.tag)
-    if spec is None:
-        return 0
-    container_path, slot_tag = spec
-    container = track.find(container_path)
-    if container is None:
-        return 0
-    slots = container.findall(slot_tag)
-    if not slots or len(slots) >= n_scenes:
-        # still normalize ids in case the list is non-sequential
-        for i, s in enumerate(container.findall(slot_tag)):
-            s.set("Id", str(i))
-        return 0
-    template = slots[-1]
-    added = n_scenes - len(slots)
-    for _ in range(added):
-        container.append(copy.deepcopy(template))
-    for i, s in enumerate(container.findall(slot_tag)):
-        s.set("Id", str(i))
+    """Pad EVERY per-scene slot list in a track to n_scenes.
+
+    Live requires one slot per Scene not just on the track's top-level session
+    list but in every device-rack chain's ClipSlotList too (A's audio tracks
+    carry several ClipSlotLists, each = scene count). Covers nested
+    ClipSlotLists and GroupTrackSlot ('Slots') containers at any depth."""
+    added = 0
+    for csl in list(track.iter("ClipSlotList")):
+        added += _pad_slot_container(csl, "ClipSlot", n_scenes)
+    for el in list(track.iter()):
+        if el.tag == "Slots" and el.find("GroupTrackSlot") is not None:
+            added += _pad_slot_container(el, "GroupTrackSlot", n_scenes)
     return added
 
 

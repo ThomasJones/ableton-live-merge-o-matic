@@ -183,26 +183,31 @@ def check_no_dup_list_ids(doc: als.AlsDoc) -> tuple[bool, str]:
 
 
 def check_clipslot_scene_consistency(doc: als.AlsDoc) -> tuple[bool, str]:
-    """Every track must hold exactly one Session ClipSlot per Scene.
+    """EVERY per-scene slot list must have exactly #scenes entries.
 
-    A merge that keeps A's Scenes but appends B's tracks (built for fewer
-    scenes) leaves B's tracks with too few ClipSlots -> Live rejects it."""
+    Not just the track's top-level session list — each device-rack chain has
+    its own ClipSlotList, and group tracks a GroupTrackSlot list, all sized to
+    the scene count. A merge that appends B's tracks (built for fewer scenes)
+    leaves these short and Live rejects with 'slot count mismatch'."""
     n_scenes = len(doc.liveset.findall("Scenes/Scene"))
-    counts = []
-    for t in doc.tracks:
-        # Only Audio/Midi tracks hold ClipSlots; Group tracks use GroupTrackSlot
-        # and Return/Master have none.
-        if t.tag not in ("AudioTrack", "MidiTrack"):
-            continue
-        slots = t.findall("DeviceChain/MainSequencer/ClipSlotList/ClipSlot")
-        counts.append(len(slots))
-    from collections import Counter
-    dist = Counter(counts)
-    bad = [c for c in counts if c != n_scenes]
-    msg = f"{n_scenes} scenes; per-track clipslot counts = {dict(dist)}"
+    # A valid per-scene slot list is either EMPTY (0, e.g. an unfrozen track's
+    # FreezeSequencer) or exactly #scenes. Partial counts are what Live rejects.
+    bad = 0
+    total = 0
+    for csl in doc.root.iter("ClipSlotList"):
+        n = len(csl.findall("ClipSlot"))
+        total += 1
+        if n not in (0, n_scenes):
+            bad += 1
+    for el in doc.root.iter():
+        if el.tag == "Slots" and el.find("GroupTrackSlot") is not None:
+            total += 1
+            if len(el.findall("GroupTrackSlot")) not in (0, n_scenes):
+                bad += 1
     if bad:
-        return False, f"{len(bad)} tracks != {n_scenes} clipslots. {msg}"
-    return True, msg
+        return False, (f"{bad}/{total} slot lists are partial (not 0 or "
+                       f"{n_scenes})")
+    return True, f"all {total} slot lists are 0 or {n_scenes} (scenes)"
 
 
 def check_send_uniformity(doc: als.AlsDoc) -> tuple[bool, str]:
