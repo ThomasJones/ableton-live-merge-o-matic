@@ -36,11 +36,16 @@ separately open instances — which is why this has to be done at the file level
 
 ## Live version — LOCKED
 
-- Target version: **Live 11.3.x** (confirm exact build, e.g. 11.3.3).
-- Both input `.als` files and the merged output must be the **same** Live
-  version. Do not re-save the inputs under a different version mid-project, and
-  do not jump to Live 12 (different format) unless committing the whole pipeline
-  to 12.
+- Target version: **Live 11.3.4** (re-locked from 11.3.3 — Project B was
+  updated/saved in 11.3.4). Both builds share the **same schema**
+  (`MinorVersion="11.0_11300"`), so they are format-compatible.
+- Project A is currently still 11.3.3. **Ideally re-save A in 11.3.4** so both
+  inputs and the merged output share one build. Until then, treating them as
+  compatible is acceptable because the schema version is identical.
+- Validation accepts Creator prefix `Ableton Live 11.3` (matches .3 and .4).
+- Both input `.als` files and the merged output must stay within the 11.3.x /
+  `11.0_11300` schema. Do not jump to Live 12 (different format) unless
+  committing the whole pipeline to 12.
 
 ## Approach (what the script does)
 
@@ -151,5 +156,5 @@ Primary project:
 Secondary project, to be copied at the 'end' of the primary project:
 
 ```txt
-/Users/tomatron/__music/_Collabs/AtomicPines/__MergeArrangements/AtomicPines_EP_Arrangements Project/AtomicPines_EP_Arrangements.als
+/Users/tomatron/__music/_Collabs/AtomicPines/__MergeArrangements/AtomicPines_EP_UpdatedToMerge Project/AtomicPines_EP_UpdatedToMerge.als
 ```

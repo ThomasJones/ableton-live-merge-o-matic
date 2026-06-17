@@ -3,7 +3,9 @@
     "allow": [
       "Bash(ls -lh \"/Users/tomatron/__music/_Collabs/AtomicPines/__MergeArrangements/AtomicPines_Arrangements Project/AtomicPines_Arrangements.als\" \"/Users/tomatron/__music/_Collabs/AtomicPines/__MergeArrangements/AtomicPines_EP_Arrangements Project/AtomicPines_EP_Arrangements.als\" 2>&1)",
       "Bash(asdf shell *)",
-      "Bash(python3 inspect_als.py '/Users/tomatron/__music/_Collabs/AtomicPines/__MergeArrangements/AtomicPines_Arrangements Project/AtomicPines_Arrangements.als' '/Users/tomatron/__music/_Collabs/AtomicPines/__MergeArrangements/AtomicPines_EP_Arrangements Project/AtomicPines_EP_Arrangements.als')"
+      "Bash(python3 inspect_als.py '/Users/tomatron/__music/_Collabs/AtomicPines/__MergeArrangements/AtomicPines_Arrangements Project/AtomicPines_Arrangements.als' '/Users/tomatron/__music/_Collabs/AtomicPines/__MergeArrangements/AtomicPines_EP_Arrangements Project/AtomicPines_EP_Arrangements.als')",
+      "Read(//Users/tomatron/__music/_Collabs/AtomicPines/__MergeArrangements/AtomicPines_EP_UpdatedToMerge Project/**)",
+      "Read(//Users/tomatron/__music/_Collabs/AtomicPines/__MergeArrangements/AtomicPines_EP_Arrangements Project/**)"
     ]
   }
 }
