@@ -180,6 +180,80 @@ def probe_time_fields(path: str) -> None:
         print(f"  {tag}: {n}")
 
 
+def probe_ids(path: str) -> None:
+    """Inventory every ID-bearing field so we can design remap_ids safely.
+
+    Two shapes carry IDs in a Live set:
+      (a) DEFINITIONS — an `Id` attribute on an element, e.g. <MidiTrack Id="167">,
+          <AutomationTarget Id="8">, <FloatEvent Id="...">. The element's identity.
+      (b) REFERENCES — a `Value` attribute on an element whose tag ends in "Id",
+          e.g. <PointeeId Value="10"/>, <TrackGroupId Value="167"/>, plus a few
+          named-attribute refs. These point AT a definition.
+
+    Live largely uses ONE integer id space governed by NextPointeeId, so a
+    faithful remap adds a constant offset to BOTH (a) and (b). This report lists
+    every tag/attr combo and its value range so nothing is missed.
+    """
+    from collections import defaultdict
+    doc = als.load(path, check_version=False)
+    print(f"# id inventory: {path}")
+    print(f"  NextPointeeId = {_txt(doc.liveset.find('NextPointeeId'))}\n")
+
+    def_holders: dict[str, list[int]] = defaultdict(list)   # tag -> [Id ints]
+    ref_value: dict[str, list[int]] = defaultdict(list)     # tag -> [Value ints]
+    ref_named: dict[str, list[int]] = defaultdict(list)     # tag/@attr -> ints
+    other_id_attrs: dict[str, list[int]] = defaultdict(list)
+
+    # Known reference attributes that are named (not the <FooId Value> shape).
+    NAMED_REF_ATTRS = {"Id"}  # only when on a *Target element; handled below
+
+    for el in doc.root.iter():
+        # (a) definitions: any element carrying its own Id
+        if "Id" in el.attrib:
+            try:
+                def_holders[el.tag].append(int(el.attrib["Id"]))
+            except ValueError:
+                pass
+        # (b) references stored as <SomethingId Value="N"/>
+        if el.tag.endswith("Id") and "Value" in el.attrib:
+            try:
+                ref_value[el.tag].append(int(el.attrib["Value"]))
+            except ValueError:
+                pass
+        # other attributes that end in Id (e.g. @TrackGroupId, @SomeId)
+        for k, v in el.attrib.items():
+            if k != "Id" and k.endswith("Id"):
+                try:
+                    other_id_attrs[f"{el.tag}/@{k}"].append(int(v))
+                except ValueError:
+                    pass
+
+    def summarize(title: str, d: dict[str, list[int]]) -> None:
+        print(f"## {title}: {len(d)} distinct tag(s)")
+        allv: list[int] = []
+        for tag, vals in sorted(d.items(), key=lambda kv: -len(kv[1])):
+            nums = [v for v in vals if v >= 0]
+            allv.extend(nums)
+            lo = min(vals) if vals else None
+            hi = max(vals) if vals else None
+            print(f"  {tag:34s} x{len(vals):<6d} range [{lo} .. {hi}]")
+        if allv:
+            print(f"  --> max (non-negative): {max(allv)}")
+        print()
+
+    summarize("DEFINITIONS (@Id on element)", def_holders)
+    summarize("REFERENCES (<XxxId Value=>)", ref_value)
+    if other_id_attrs:
+        summarize("OTHER @*Id attributes", other_id_attrs)
+
+    # Global watermark facts.
+    all_def = [v for vs in def_holders.values() for v in vs if v >= 0]
+    all_ref = [v for vs in ref_value.values() for v in vs if v >= 0]
+    print("## summary")
+    print(f"  max defined Id   : {max(all_def) if all_def else None}")
+    print(f"  max referenced Id: {max(all_ref) if all_ref else None}")
+
+
 def show_path(path: str, xpath: str, depth: int = 1) -> None:
     """Dump the element(s) at an ElementTree xpath (relative to LiveSet),
     listing each match's attributes and its children to `depth` levels.
@@ -214,6 +288,10 @@ if __name__ == "__main__":
         files = [a for a in sys.argv[3:] if not a.isdigit()]
         for p in files:
             show_path(p, xpath, depth)
+            print()
+    elif sys.argv[1] == "--probe-ids":
+        for p in sys.argv[2:]:
+            probe_ids(p)
             print()
     elif sys.argv[1] == "--probe-time":
         for p in sys.argv[2:]:

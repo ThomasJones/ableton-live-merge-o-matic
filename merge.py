@@ -223,6 +223,151 @@ def arrangement_length(doc: als.AlsDoc) -> LengthReport:
     )
 
 
+# --- ID namespaces --------------------------------------------------------
+
+TRACK_DEF_TAGS = {"AudioTrack", "MidiTrack", "GroupTrack", "ReturnTrack"}
+
+
+def is_pointee_def_tag(tag: str) -> bool:
+    """True if an element with this tag carries a pointee-space @Id.
+
+    Pointee space (governed by NextPointeeId) = automation/modulation targets.
+    A param defines an AutomationTarget Id AND a consecutive ModulationTarget
+    Id; macros use ControllerTargets.N; some refs resolve to Pointee elements.
+    """
+    return (
+        tag in ("AutomationTarget", "ModulationTarget", "Pointee")
+        or tag.endswith("ModulationTarget")
+        or tag.startswith("ControllerTargets.")
+    )
+
+
+def pointee_def_ids(doc: als.AlsDoc) -> set[int]:
+    out: set[int] = set()
+    for el in doc.root.iter():
+        if is_pointee_def_tag(el.tag) and "Id" in el.attrib:
+            try:
+                out.add(int(el.attrib["Id"]))
+            except ValueError:
+                pass
+    return out
+
+
+def pointee_ref_elems(doc: als.AlsDoc) -> list[tuple[ET.Element, str]]:
+    """Every pointee REFERENCE as (element, attr). PointeeId/@Value plus any
+    @TargetId attribute. Values < 0 are 'none' and should be left alone."""
+    out: list[tuple[ET.Element, str]] = []
+    for el in doc.root.iter():
+        if el.tag == "PointeeId" and "Value" in el.attrib:
+            out.append((el, "Value"))
+        if "TargetId" in el.attrib:
+            out.append((el, "TargetId"))
+    return out
+
+
+def track_def_ids(doc: als.AlsDoc) -> set[int]:
+    out: set[int] = set()
+    for el in doc.root.iter():
+        if el.tag in TRACK_DEF_TAGS and "Id" in el.attrib:
+            out.add(int(el.attrib["Id"]))
+    return out
+
+
+def track_ref_elems(doc: als.AlsDoc) -> list[ET.Element]:
+    """TrackGroupId / LinkedTrackGroupId reference elements (@Value)."""
+    return [el for el in doc.root.iter()
+            if el.tag in ("TrackGroupId", "LinkedTrackGroupId")
+            and "Value" in el.attrib]
+
+
+def unresolved_pointee_refs(doc: als.AlsDoc) -> list[int]:
+    """Pointee ref values (>=0) that don't resolve to a pointee def — i.e.
+    dangling automation/modulation links. Empty list = clean."""
+    defs = pointee_def_ids(doc)
+    bad: list[int] = []
+    for el, attr in pointee_ref_elems(doc):
+        try:
+            v = int(el.get(attr))
+        except (TypeError, ValueError):
+            continue
+        if v >= 0 and v not in defs:
+            bad.append(v)
+    return bad
+
+
+def unresolved_track_refs(doc: als.AlsDoc) -> list[int]:
+    defs = track_def_ids(doc)
+    bad: list[int] = []
+    for el in track_ref_elems(doc):
+        try:
+            v = int(el.get("Value"))
+        except (TypeError, ValueError):
+            continue
+        if v >= 0 and v not in defs:
+            bad.append(v)
+    return bad
+
+
+def remap_ids(doc: als.AlsDoc, pointee_offset: int, track_offset: int) -> dict:
+    """Lift B's two overlapping ID namespaces above A's, keeping refs intact.
+
+    pointee_offset added to every pointee DEF @Id and every pointee REF
+    (PointeeId/@Value, @TargetId). track_offset added to every track DEF @Id and
+    every TrackGroupId/LinkedTrackGroupId ref. Negative ('none') refs untouched.
+
+    Pre-asserts B's own refs all resolve (so we never start from a broken set),
+    and that defs and offset won't alias. Returns per-category counts.
+    """
+    # Safety: B must be internally consistent BEFORE we touch it.
+    bad_p = unresolved_pointee_refs(doc)
+    bad_t = unresolved_track_refs(doc)
+    if bad_p or bad_t:
+        raise ValueError(
+            f"input has dangling refs before remap: pointee={bad_p[:5]} "
+            f"track={bad_t[:5]} — predicate likely missing a tag")
+
+    counts = {"pointee_def": 0, "pointee_ref": 0,
+              "track_def": 0, "track_ref": 0}
+
+    for el in doc.root.iter():
+        if is_pointee_def_tag(el.tag) and "Id" in el.attrib:
+            try:
+                el.set("Id", str(int(el.attrib["Id"]) + pointee_offset))
+                counts["pointee_def"] += 1
+            except ValueError:
+                pass
+        elif el.tag in TRACK_DEF_TAGS and "Id" in el.attrib:
+            el.set("Id", str(int(el.attrib["Id"]) + track_offset))
+            counts["track_def"] += 1
+
+    for el, attr in pointee_ref_elems(doc):
+        try:
+            v = int(el.get(attr))
+        except (TypeError, ValueError):
+            continue
+        if v >= 0:
+            el.set(attr, str(v + pointee_offset))
+            counts["pointee_ref"] += 1
+
+    for el in track_ref_elems(doc):
+        try:
+            v = int(el.get("Value"))
+        except (TypeError, ValueError):
+            continue
+        if v >= 0:
+            el.set("Value", str(v + track_offset))
+            counts["track_ref"] += 1
+
+    # Post-assert: still consistent after remap.
+    bad_p = unresolved_pointee_refs(doc)
+    bad_t = unresolved_track_refs(doc)
+    if bad_p or bad_t:
+        raise ValueError(
+            f"remap produced dangling refs: pointee={bad_p[:5]} track={bad_t[:5]}")
+
+    return counts
+
+
 # --- shift B onto the merged timeline ------------------------------------
 
 def _shift_attr(el: ET.Element, attr: str, offset: float) -> int:
@@ -328,6 +473,41 @@ def oracle_check(orig_b: str, silence_b: str, inserted_beats: float) -> bool:
 
 if __name__ == "__main__":
     import sys
+    if len(sys.argv) > 1 and sys.argv[1] == "--remap-selftest":
+        base = ("/Users/tomatron/__music/_Collabs/AtomicPines/"
+                "__MergeArrangements/")
+        a = als.load(base + "AtomicPines_Arrangements Project/"
+                     "AtomicPines_Arrangements.als", check_version=False)
+        b = als.load(base + "AtomicPines_EP_UpdatedToMerge Project/"
+                     "AtomicPines_EP_UpdatedToMerge.als", check_version=False)
+
+        a_pmax = max(pointee_def_ids(a))
+        a_tmax = max(track_def_ids(a))
+        p_off = int(a.liveset.find("NextPointeeId").get("Value"))  # ≥ a_pmax+1
+        t_off = a_tmax + 1
+        print(f"A pointee max={a_pmax}, NextPointeeId(p_off)={p_off}")
+        print(f"A track max={a_tmax}, t_off={t_off}")
+        print(f"B before: pointee refs unresolved={len(unresolved_pointee_refs(b))}, "
+              f"track refs unresolved={len(unresolved_track_refs(b))}")
+
+        counts = remap_ids(b, p_off, t_off)
+        print(f"remap counts: {counts}")
+
+        # Verify: every B pointee/track def now sits above A's, no collisions.
+        b_pids = pointee_def_ids(b)
+        b_tids = track_def_ids(b)
+        a_pids = pointee_def_ids(a)
+        a_tids = track_def_ids(a)
+        print(f"B pointee ids now in [{min(b_pids)}..{max(b_pids)}]  "
+              f"collisions with A: {len(b_pids & a_pids)}")
+        print(f"B track ids now in [{min(b_tids)}..{max(b_tids)}]  "
+              f"collisions with A: {len(b_tids & a_tids)}")
+        print(f"B dangling after remap: pointee={len(unresolved_pointee_refs(b))}, "
+              f"track={len(unresolved_track_refs(b))}")
+        ok = (not (b_pids & a_pids) and not (b_tids & a_tids)
+              and not unresolved_pointee_refs(b) and not unresolved_track_refs(b))
+        print("REMAP SELFTEST:", "PASS" if ok else "FAIL")
+        sys.exit(0 if ok else 1)
     if len(sys.argv) > 1 and sys.argv[1] == "--oracle":
         base = ("/Users/tomatron/__music/_Collabs/AtomicPines/"
                 "__MergeArrangements/AtomicPines_EP_UpdatedToMerge Project/")
