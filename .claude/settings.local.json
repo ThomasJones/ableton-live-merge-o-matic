@@ -14,7 +14,8 @@
       "Bash(python3 merge.py --remap-selftest)",
       "Bash(git commit -q -m 'Add remap_ids \\(pointee + track namespaces\\) with dangling-ref guards *)",
       "Bash(python3 validate.py '/Users/tomatron/__music/_Collabs/AtomicPines/__MergeArrangements/AtomicPines_Arrangements Project/AtomicPines_Arrangements.als' '/Users/tomatron/__music/_Collabs/AtomicPines/__MergeArrangements/AtomicPines_EP_UpdatedToMerge Project/AtomicPines_EP_UpdatedToMerge.als')",
-      "Bash(git commit -q -m 'Start validate.py with check_sends_unused *)"
+      "Bash(git commit -q -m 'Start validate.py with check_sends_unused *)",
+      "Bash(python3 inspect_als.py --probe-duplist '/Users/tomatron/__music/_Collabs/AtomicPines/__MergeArrangements/AtomicPines_Arrangements Project/AtomicPines_MERGED.als')"
     ]
   }
 }

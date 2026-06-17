@@ -151,6 +151,60 @@ def check_watermark(doc: als.AlsDoc) -> tuple[bool, str]:
     return False, f"NextPointeeId={nxt} NOT above max pointee id={pmax}"
 
 
+def check_no_dup_list_ids(doc: als.AlsDoc) -> tuple[bool, str]:
+    """No parent list holds two children sharing an @Id.
+
+    This is the exact condition behind Live's 'non unique list ids' load error
+    (e.g. appending B's locators onto A's without renumbering)."""
+    from collections import defaultdict
+    parent = {c: p for p in doc.root.iter() for c in p}
+    buckets: dict[tuple[int, str], list[int]] = defaultdict(list)
+    holder: dict[tuple[int, str], str] = {}
+    for el in doc.root.iter():
+        if "Id" not in el.attrib:
+            continue
+        p = parent.get(el)
+        if p is None:
+            continue
+        try:
+            i = int(el.attrib["Id"])
+        except ValueError:
+            continue
+        key = (id(p), el.tag)
+        buckets[key].append(i)
+        holder[key] = p.tag
+    offenders = []
+    for key, ids in buckets.items():
+        if len(ids) != len(set(ids)):
+            offenders.append(f"<{holder[key]}>/<{key[1]}>")
+    if offenders:
+        return False, f"duplicate list ids in: {', '.join(offenders[:6])}"
+    return True, "no duplicate ids within any list"
+
+
+def check_clipslot_scene_consistency(doc: als.AlsDoc) -> tuple[bool, str]:
+    """Every track must hold exactly one Session ClipSlot per Scene.
+
+    A merge that keeps A's Scenes but appends B's tracks (built for fewer
+    scenes) leaves B's tracks with too few ClipSlots -> Live rejects it."""
+    n_scenes = len(doc.liveset.findall("Scenes/Scene"))
+    counts = []
+    for t in doc.tracks:
+        # Only Audio/Midi tracks hold ClipSlots; Group tracks use GroupTrackSlot
+        # and Return/Master have none.
+        if t.tag not in ("AudioTrack", "MidiTrack"):
+            continue
+        slots = t.findall("DeviceChain/MainSequencer/ClipSlotList/ClipSlot")
+        counts.append(len(slots))
+    from collections import Counter
+    dist = Counter(counts)
+    bad = [c for c in counts if c != n_scenes]
+    msg = f"{n_scenes} scenes; per-track clipslot counts = {dict(dist)}"
+    if bad:
+        return False, f"{len(bad)} tracks != {n_scenes} clipslots. {msg}"
+    return True, msg
+
+
 def check_send_uniformity(doc: als.AlsDoc) -> tuple[bool, str]:
     """Every non-return track has the same number of send holders = #returns."""
     returns = [t for t in doc.tracks if t.tag == "ReturnTrack"]
@@ -175,8 +229,9 @@ def tier1(path: str) -> bool:
         return False
     doc = als.load(path, check_version=False)
     all_ok = ok
-    for fn in (check_version, check_no_dup_ids, check_no_dangling,
-               check_watermark, check_send_uniformity):
+    for fn in (check_version, check_no_dup_ids, check_no_dup_list_ids,
+               check_no_dangling, check_watermark, check_send_uniformity,
+               check_clipslot_scene_consistency):
         ok, msg = fn(doc)
         all_ok = all_ok and ok
         print(f"  [{'PASS' if ok else 'FAIL'}] {fn.__name__}: {msg}")

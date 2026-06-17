@@ -20,6 +20,7 @@ time and must never be treated as one.
 
 from __future__ import annotations
 
+import copy
 import math
 from dataclasses import dataclass
 from xml.etree import ElementTree as ET
@@ -543,6 +544,40 @@ def _fmt_num(x: float) -> str:
     return str(int(x)) if x == int(x) else repr(x)
 
 
+# Per-scene session-slot containers: (container xpath, slot tag) by track tag.
+_SLOT_LISTS = {
+    "AudioTrack": ("DeviceChain/MainSequencer/ClipSlotList", "ClipSlot"),
+    "MidiTrack": ("DeviceChain/MainSequencer/ClipSlotList", "ClipSlot"),
+    "GroupTrack": ("Slots", "GroupTrackSlot"),
+}
+
+
+def _pad_track_slots(track: ET.Element, n_scenes: int) -> int:
+    """Pad a track's session-slot list up to n_scenes by cloning its last empty
+    slot. Live requires exactly one slot per Scene on every track. Returns the
+    number of slots added."""
+    spec = _SLOT_LISTS.get(track.tag)
+    if spec is None:
+        return 0
+    container_path, slot_tag = spec
+    container = track.find(container_path)
+    if container is None:
+        return 0
+    slots = container.findall(slot_tag)
+    if not slots or len(slots) >= n_scenes:
+        # still normalize ids in case the list is non-sequential
+        for i, s in enumerate(container.findall(slot_tag)):
+            s.set("Id", str(i))
+        return 0
+    template = slots[-1]
+    added = n_scenes - len(slots)
+    for _ in range(added):
+        container.append(copy.deepcopy(template))
+    for i, s in enumerate(container.findall(slot_tag)):
+        s.set("Id", str(i))
+    return added
+
+
 def graft(doc_a: als.AlsDoc, doc_b: als.AlsDoc, seam_time: float) -> dict:
     """Assemble the merged set into doc_a (mutated in place).
 
@@ -555,10 +590,13 @@ def graft(doc_a: als.AlsDoc, doc_b: als.AlsDoc, seam_time: float) -> dict:
     B's return tracks are dropped (sends verified unused; B's tracks keep their
     2 send holders matching A's 2 returns).
     """
-    counts = {"tracks_added": 0, "tempo_events": 0, "timesig_events": 0,
-              "locators_added": 0}
+    counts = {"tracks_added": 0, "slots_padded": 0, "tempo_events": 0,
+              "timesig_events": 0, "locators_added": 0}
 
     # 1. tracks — insert before A's first ReturnTrack (returns stay last).
+    #    Pad each B track's session slots to A's scene count first (Live needs
+    #    exactly one ClipSlot/GroupTrackSlot per Scene).
+    n_scenes = len(doc_a.liveset.findall("Scenes/Scene"))
     a_tracks = doc_a.tracks
     children = list(a_tracks)
     insert_at = len(children)
@@ -568,6 +606,7 @@ def graft(doc_a: als.AlsDoc, doc_b: als.AlsDoc, seam_time: float) -> dict:
             break
     b_tracks = [t for t in doc_b.tracks if t.tag != "ReturnTrack"]
     for offset, t in enumerate(b_tracks):
+        counts["slots_padded"] += _pad_track_slots(t, n_scenes)
         a_tracks.insert(insert_at + offset, t)
         counts["tracks_added"] += 1
 
@@ -581,13 +620,16 @@ def graft(doc_a: als.AlsDoc, doc_b: als.AlsDoc, seam_time: float) -> dict:
         counts["timesig_events"] = _splice_envelope(
             a_env["timesig"], b_env["timesig"], seam_time)
 
-    # 3. locators
+    # 3. locators — append B's, then renumber the whole list so ids are unique
+    #    within the Locators list (Live rejects "non unique list ids").
     a_loc = doc_a.locators.find("Locators")
     b_loc = doc_b.locators.find("Locators")
     if a_loc is not None and b_loc is not None:
         for loc in list(b_loc):
             a_loc.append(loc)
             counts["locators_added"] += 1
+        for i, loc in enumerate(a_loc.findall("Locator")):
+            loc.set("Id", str(i))
 
     # 4. watermark
     merged_pmax = max(pointee_def_ids(doc_a))

@@ -180,6 +180,53 @@ def probe_time_fields(path: str) -> None:
         print(f"  {tag}: {n}")
 
 
+def probe_dup_list_ids(path: str) -> None:
+    """Find every parent container holding child elements with duplicate @Id.
+
+    This is exactly what Live's 'non unique list ids' load error flags: within
+    a given list, each item's Id must be unique. Reports each offending parent,
+    the child tag, and the colliding ids.
+    """
+    from collections import defaultdict
+    doc = als.load(path, check_version=False)
+    parent = {c: p for p in doc.root.iter() for c in p}
+
+    # group (parent, child-tag) -> list of ids
+    buckets: dict[tuple[int, str], list[int]] = defaultdict(list)
+    holder: dict[tuple[int, str], ET.Element] = {}
+    for el in doc.root.iter():
+        if "Id" not in el.attrib:
+            continue
+        p = parent.get(el)
+        if p is None:
+            continue
+        try:
+            i = int(el.attrib["Id"])
+        except ValueError:
+            continue
+        key = (id(p), el.tag)
+        buckets[key].append(i)
+        holder[key] = p
+
+    print(f"# duplicate list-id scan: {path}\n")
+    found = False
+    for key, ids in buckets.items():
+        seen, dups = set(), set()
+        for i in ids:
+            if i in seen:
+                dups.add(i)
+            seen.add(i)
+        if dups:
+            found = True
+            p = holder[key]
+            ptag = p.tag
+            child_tag = key[1]
+            print(f"  parent <{ptag}> child <{child_tag}>: {len(ids)} items, "
+                  f"{len(dups)} duplicated id(s) e.g. {sorted(dups)[:8]}")
+    if not found:
+        print("  no duplicate list ids found")
+
+
 def probe_ids(path: str) -> None:
     """Inventory every ID-bearing field so we can design remap_ids safely.
 
@@ -254,6 +301,38 @@ def probe_ids(path: str) -> None:
     print(f"  max referenced Id: {max(all_ref) if all_ref else None}")
 
 
+def find_path_to(path: str, tag: str) -> None:
+    """Report the ancestry path of the first element with `tag`, and how many
+    such elements sit under each enclosing top-level track. Used to locate the
+    per-scene slot containers (ClipSlot, GroupTrackSlot) for padding."""
+    doc = als.load(path, check_version=False)
+    parent = {c: p for p in doc.root.iter() for c in p}
+
+    first = next((e for e in doc.root.iter() if e.tag == tag), None)
+    if first is None:
+        print(f"# no <{tag}> found in {path}")
+        return
+
+    chain = []
+    cur = first
+    while cur is not None:
+        chain.append(cur.tag)
+        cur = parent.get(cur)
+    print(f"# <{tag}> ancestry (leaf -> root):")
+    print("  " + " <- ".join(chain))
+
+    # Per-track counts of this tag, by track tag.
+    from collections import defaultdict
+    per = defaultdict(list)
+    for t in doc.tracks:
+        n = len(t.findall(f".//{tag}"))
+        per[t.tag].append(n)
+    print(f"\n# per-track <{tag}> counts:")
+    for ttag, counts in per.items():
+        from collections import Counter
+        print(f"  {ttag}: {dict(Counter(counts))}")
+
+
 def show_path(path: str, xpath: str, depth: int = 1) -> None:
     """Dump the element(s) at an ElementTree xpath (relative to LiveSet),
     listing each match's attributes and its children to `depth` levels.
@@ -288,6 +367,16 @@ if __name__ == "__main__":
         files = [a for a in sys.argv[3:] if not a.isdigit()]
         for p in files:
             show_path(p, xpath, depth)
+            print()
+    elif sys.argv[1] == "--find-path":
+        # --find-path <tag> <file...>
+        tag = sys.argv[2]
+        for p in sys.argv[3:]:
+            find_path_to(p, tag)
+            print()
+    elif sys.argv[1] == "--probe-duplist":
+        for p in sys.argv[2:]:
+            probe_dup_list_ids(p)
             print()
     elif sys.argv[1] == "--probe-ids":
         for p in sys.argv[2:]:
